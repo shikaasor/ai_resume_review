@@ -51,6 +51,7 @@ pg = st.navigation(
     [
         st.Page(_home, title="Home", icon="🏠"),
         st.Page("pages/1_Review.py", title="Review", icon="📄"),
+        st.Page("pages/2_Scorecard_Manager.py", title="Scorecard Manager", icon="⚙️"),
     ]
 )
 pg.run()
