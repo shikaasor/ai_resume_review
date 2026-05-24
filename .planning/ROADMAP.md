@@ -18,8 +18,13 @@ even if running evaluation with a custom scorecard is not yet hooked up.
 **Plans:** 4 plans (2 waves)
 
 Plans:
+**Wave 1**
+
 - [ ] 01-01-PLAN.md — Multi-page conversion: extract app_core, homepage entrypoint, Review page (FR-1)
 - [ ] 01-02-PLAN.md — JSON persistence layer scorecard_store with key derivation/dedup, TDD (FR-2/3/4)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+
 - [ ] 01-03-PLAN.md — Scorecard Manager page: list + create/edit metric builder + delete confirm (FR-2/3)
 - [ ] 01-04-PLAN.md — Wire custom scorecards into the Review evaluation dropdown (FR-2/4)
 
