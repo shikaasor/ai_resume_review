@@ -4,7 +4,8 @@
     "yolo_mode": false,
     "granularity": "phase",
     "git_commits": true,
-    "use_agents": true
+    "use_agents": true,
+    "_auto_chain_active": false
   },
   "intel": {
     "enabled": false
