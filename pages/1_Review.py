@@ -16,6 +16,7 @@ from app_core import (
     extract_text_from_file,
 )
 from typing import List, Dict
+from scorecard_store import load_scorecards
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
@@ -54,12 +55,28 @@ with st.sidebar:
 
     st.divider()
     st.markdown("## 📋 Scorecard")
+
+    # Build merged dropdown: hardcoded + custom scorecards
+    custom_scs = load_scorecards()
+    merged_scorecards = dict(SCORECARDS)
+    for sc in custom_scs:
+        label = f"Custom: {sc['name']}"
+        merged_scorecards[label] = {
+            "system_prompt": "",
+            "requires_jd": False,
+            "score_fields": [(m["key"], m["label"]) for m in sc.get("metrics", [])],
+            "info_fields": [],
+            "required_keys": {m["key"] for m in sc.get("metrics", [])} | {
+                "name_applicant", "phone_number", "email_address", "overall_assessment"
+            },
+        }
+
     scorecard_name = st.selectbox(
         "Evaluation template",
-        list(SCORECARDS.keys()),
+        list(merged_scorecards.keys()),
         help="Select the scoring rubric to apply to all uploaded resumes.",
     )
-    active_scorecard = SCORECARDS[scorecard_name]
+    active_scorecard = merged_scorecards[scorecard_name]
 
     st.divider()
     st.markdown("## 🔍 OCR (Images)")
@@ -150,6 +167,14 @@ with col_btn:
     submit = st.button("ANALYZE CANDIDATES", use_container_width=True)
 
 if not submit:
+    st.stop()
+
+# Guard: custom scorecards are not yet wired for LLM evaluation
+if not active_scorecard.get("system_prompt"):
+    st.info(
+        "Custom scorecard evaluation is coming in the next phase — "
+        "analysis is not yet wired for custom metrics."
+    )
     st.stop()
 
 # Validation
