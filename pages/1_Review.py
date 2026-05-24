@@ -17,14 +17,6 @@ from app_core import (
 )
 from typing import List, Dict
 
-# ── Page config ───────────────────────────────────────────────────────────────
-st.set_page_config(
-    layout="wide",
-    page_title="Resume Review",
-    page_icon="icon.png",
-)
-inject_custom_css()
-
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## ⚙️ AI Provider")
