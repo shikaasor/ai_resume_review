@@ -1,0 +1,12 @@
+{
+  "version": "1.0",
+  "workflow": {
+    "yolo_mode": false,
+    "granularity": "phase",
+    "git_commits": true,
+    "use_agents": true
+  },
+  "intel": {
+    "enabled": false
+  }
+}
