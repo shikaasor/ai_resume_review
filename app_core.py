@@ -15,27 +15,27 @@ load_dotenv()
 # ── Provider configuration ────────────────────────────────────────────────────
 PROVIDERS: Dict[str, dict] = {
     "Gemini": {
-        "models": ["gemini-3.1-flash-lite-preview", "gemini-3-flash-preview", "gemini-2.5-flash-lite"],
+        "models": ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon"],
         "env_key": "GEMINI_API_KEY",
         "requires_key": True,
     },
     "Claude": {
-        "models": ["claude-opus-4-6", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001"],
+        "models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
         "env_key": "CLAUDE_API_KEY",
         "requires_key": True,
     },
     "OpenAI": {
-        "models": ["gpt-4o", "gpt-4.1-mini", "gpt-4-turbo"],
+        "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"],
         "env_key": "OPENAI_API_KEY2",
         "requires_key": True,
     },
     "Ollama": {
-        "models": ["deepseek-v3.1:671b-cloud", "gpt-oss:120b-cloud", "minimax-m2.7:cloud", "lfm", "gemma"],
+        "models": ["gemma4:e4b", "deepseek-v4.1-flash:cloud", "glm-5.3-flash:cloud", "minimax-m3:cloud", "kimi-k3:cloud", "deepseek-v4-pro:cloud"],
         "env_key": None,
         "requires_key": False,
     },
     "Groq": {
-        "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"],
+        "models": ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
         "env_key": "GROQ_API_KEY",
         "requires_key": True,
     },
@@ -213,11 +213,12 @@ def call_llm(
         kwargs = {"system": system_prompt} if system_prompt else {}
         message = client.messages.create(
             model=model,
-            max_tokens=2048,
+            max_tokens=16000,  # Covers thinking as well as the visible response.
             messages=[{"role": "user", "content": user_prompt}],
             **kwargs,
         )
-        return message.content[0].text
+        # Current models can return thinking blocks before the text block.
+        return "".join(block.text for block in message.content if block.type == "text")
 
     elif provider == "OpenAI":
         from openai import OpenAI
