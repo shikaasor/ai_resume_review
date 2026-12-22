@@ -11,7 +11,7 @@ from app_core import (
     generate_excel,
     render_candidate_card,
     render_results_table,
-    overall_score,
+    rank_reviews,
     inject_custom_css,
     extract_text_from_file,
 )
@@ -215,8 +215,7 @@ for file in uploaded_files:
         progress_bar.empty()
 
         if reviews:
-            sf = active_scorecard["score_fields"]
-            reviews.sort(key=lambda r: overall_score(r, sf), reverse=True)
+            reviews = rank_reviews(reviews, active_scorecard)
             all_reviews.extend(reviews)
             render_results_table(reviews, file.name, active_scorecard)
         else:
@@ -243,7 +242,7 @@ for file in uploaded_files:
 
 if len(all_reviews) > 1:
     st.markdown("---")
-    xlsx_all = generate_excel(all_reviews, active_scorecard)
+    xlsx_all = generate_excel(rank_reviews(all_reviews, active_scorecard), active_scorecard)
     st.download_button(
         "⬇ Download Full Scorecard (Excel)",
         xlsx_all,

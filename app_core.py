@@ -1,6 +1,7 @@
 import re
 import json
 import time
+from datetime import date
 from io import BytesIO
 import streamlit as st
 import os
@@ -13,19 +14,53 @@ from typing import List, Dict, Optional
 load_dotenv()
 
 # ── Provider configuration ────────────────────────────────────────────────────
+# Models are ordered low to high cost within each provider.
 PROVIDERS: Dict[str, dict] = {
     "Gemini": {
-        "models": ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon"],
+        "models": [
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3-flash-preview",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-3.1-pro-preview",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+        ],
         "env_key": "GEMINI_API_KEY",
         "requires_key": True,
     },
     "Claude": {
-        "models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"],
+        "models": [
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-fable-5-2",
+        ],
         "env_key": "CLAUDE_API_KEY",
         "requires_key": True,
     },
     "OpenAI": {
-        "models": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"],
+        "models": [
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.4-mini",
+            "gpt-6.1-terra",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "gpt-6-astra",
+        ],
         "env_key": "OPENAI_API_KEY2",
         "requires_key": True,
     },
@@ -97,6 +132,19 @@ SCORE_FIELDS_GENERAL = [
     ("application_completeness",     "Application Completeness"),
 ]
 
+# Share of the overall percentage, out of 100. Scorecards without weights count
+# every dimension equally.
+SCORE_WEIGHTS_GENERAL = {
+    "technical_functional_skills": 25,
+    "years_depth_of_experience":   25,
+    "education_credentials":       15,
+    "sector_industry_fit":         10,
+    "problem_solving_analytical":  10,
+    "leadership_management":        5,
+    "communication_reporting":      5,
+    "application_completeness":     5,
+}
+
 SCORE_FIELDS_CV_JD = [
     ("jd_qualification_match", "Qualification Match"),
     ("jd_experience_match",    "Experience Match"),
@@ -136,6 +184,7 @@ SCORECARDS = {
     "General": {
         "system_prompt": SYSTEM_PROMPT_GENERAL,
         "score_fields": SCORE_FIELDS_GENERAL,
+        "score_weights": SCORE_WEIGHTS_GENERAL,
         "requires_jd": False,
         "required_keys": {
             "name_applicant", "phone_number", "email_address",
@@ -415,10 +464,12 @@ def generate_review(
     scorecard: dict,
 ) -> Optional[Dict]:
     try:
+        # Models don't know the current date, so "Present" roles need it supplied.
+        today = date.today().isoformat()
         if jd.strip():
-            user_prompt = USER_PROMPT.format(text=text, jd=jd)
+            user_prompt = USER_PROMPT.format(text=text, jd=jd, today=today)
         else:
-            user_prompt = f"RESUME:\n{text}"
+            user_prompt = f"TODAY'S DATE: {today}\n\n<resume>\n{text}\n</resume>"
         content = call_llm(
             user_prompt, provider, model, api_key, ollama_host,
             system_prompt=scorecard["system_prompt"],
@@ -428,7 +479,7 @@ def generate_review(
             st.error("Could not parse the model response. Raw output:")
             st.code(content)
         else:
-            result["percentage_suitability"] = overall_score(result, scorecard["score_fields"])
+            result["percentage_suitability"] = overall_score(result, scorecard)
         return result
     except Exception as e:
         st.error(f"Error from {provider}: {e}")
@@ -485,10 +536,32 @@ def process_zip_file(
 
 
 # ── Score helpers ─────────────────────────────────────────────────────────────
-def overall_score(review: Dict, score_fields: list) -> float:
-    """Compute an overall percentage from the scored fields."""
-    total = sum(review.get(k, 1) for k, _ in score_fields)
-    return round(total / (len(score_fields) * 5) * 100, 1)
+def overall_score(review: Dict, scorecard: dict) -> float:
+    """Compute an overall percentage from the scored fields, weighted if the scorecard has weights."""
+    weights = scorecard.get("score_weights", {})
+    pairs = [(review.get(k, 1), weights.get(k, 1)) for k, _ in scorecard["score_fields"]]
+    total = sum(score * weight for score, weight in pairs)
+    return round(total / (sum(weight for _, weight in pairs) * 5) * 100, 1)
+
+
+VERDICTS = ("strongly recommend", "recommend", "consider", "do not recommend")
+
+
+def verdict_rank(review: Dict) -> int:
+    """Position of the review's verdict in VERDICTS, best first.
+
+    An unrecognised verdict ranks with "consider" so a person still looks at it.
+    """
+    text = re.sub(r"^[^a-z]+", "", str(review.get("overall_assessment", "")).lower())
+    for rank, verdict in enumerate(VERDICTS):
+        if text.startswith(verdict):
+            return rank
+    return VERDICTS.index("consider")
+
+
+def rank_reviews(reviews: List[Dict], scorecard: dict) -> List[Dict]:
+    """Return reviews sorted by verdict, then by overall percentage, best first."""
+    return sorted(reviews, key=lambda r: (verdict_rank(r), -overall_score(r, scorecard)))
 
 
 def score_css_class(pct: float) -> str:
@@ -607,7 +680,7 @@ def inject_custom_css():
 # ── Result renderers ──────────────────────────────────────────────────────────
 def render_candidate_card(review: Dict, scorecard: dict):
     score_fields = scorecard["score_fields"]
-    pct = overall_score(review, score_fields)
+    pct = overall_score(review, scorecard)
     css_cls = score_css_class(pct)
     name = review.get("name_applicant", "Unknown")
     phone = review.get("phone_number", "Not provided")
@@ -801,7 +874,7 @@ def render_results_table(reviews: List[Dict], source_name: str, scorecard: dict)
     score_fields = scorecard["score_fields"]
     info_fields  = scorecard["info_fields"]
 
-    scores = [overall_score(r, score_fields) for r in reviews]
+    scores = [overall_score(r, scorecard) for r in reviews]
     c1, c2, c3 = st.columns(3)
     c1.metric("Candidates", len(reviews))
     c2.metric("Avg. Score", f"{sum(scores) / len(scores):.1f}%" if scores else "N/A")
@@ -811,7 +884,7 @@ def render_results_table(reviews: List[Dict], source_name: str, scorecard: dict)
     for r in reviews:
         row = {
             "Name": r.get("name_applicant", ""),
-            "Overall %": r.get("percentage_suitability", overall_score(r, score_fields)),
+            "Overall %": r.get("percentage_suitability", overall_score(r, scorecard)),
             "Assessment": r.get("overall_assessment", ""),
             "Email": r.get("email_address", ""),
             "Phone": r.get("phone_number", ""),

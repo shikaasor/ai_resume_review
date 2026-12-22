@@ -1,5 +1,9 @@
-RESUME:
-{text}
+TODAY'S DATE: {today}
 
-JOB DESCRIPTION:
+<job_description>
 {jd}
+</job_description>
+
+<resume>
+{text}
+</resume>
