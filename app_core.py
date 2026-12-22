@@ -1,4 +1,5 @@
 import re
+import difflib
 import json
 import base64
 import time
@@ -435,6 +436,15 @@ def extract_text_from_file(
 
 
 # ── Response parsing & review generation ─────────────────────────────────────
+def _fix_misspelled_keys(data: Dict, required: set) -> None:
+    """Rename keys the model misspelled slightly, e.g. "..._of_experiences"."""
+    for key in sorted(required - data.keys()):
+        unexpected = [k for k in data if k not in required]
+        match = difflib.get_close_matches(key, unexpected, n=1, cutoff=0.9)
+        if match:
+            data[key] = data.pop(match[0])
+
+
 def parse_response(content: str, scorecard: dict) -> Optional[Dict]:
     """Extract and validate the JSON scorecard from the LLM response."""
     cleaned = re.sub(r"```(?:json)?", "", content).strip().strip("`").strip()
@@ -445,6 +455,7 @@ def parse_response(content: str, scorecard: dict) -> Optional[Dict]:
         data = json.loads(match.group())
     except json.JSONDecodeError:
         return None
+    _fix_misspelled_keys(data, scorecard["required_keys"])
     if not scorecard["required_keys"].issubset(data.keys()):
         return None
     for key, _ in scorecard["score_fields"]:
@@ -470,14 +481,17 @@ def generate_review(
         user_prompt = USER_PROMPT.format(text=text, jd=jd, today=today)
     else:
         user_prompt = f"TODAY'S DATE: {today}\n\n<resume>\n{text}\n</resume>"
-    content = call_with_retries(
-        lambda: call_llm(
-            user_prompt, provider, model, api_key, ollama_host,
-            system_prompt=scorecard["system_prompt"],
-        ),
-        _show_wait,
-    )
-    result = parse_response(content, scorecard)
+    for _ in range(2):  # A second try usually fixes a badly formed reply.
+        content = call_with_retries(
+            lambda: call_llm(
+                user_prompt, provider, model, api_key, ollama_host,
+                system_prompt=scorecard["system_prompt"],
+            ),
+            _show_wait,
+        )
+        result = parse_response(content, scorecard)
+        if result is not None:
+            break
     if result is None:
         st.error("Could not parse the model response. Raw output:")
         st.code(content)
