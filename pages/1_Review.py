@@ -6,16 +6,16 @@ from app_core import (
     OCR_ENGINES,
     EXCEL_MIME,
     build_page_reader,
-    generate_review,
+    review_file,
     process_zip_file,
     generate_excel,
     render_candidate_card,
     render_results_table,
     rank_reviews,
     inject_custom_css,
-    extract_text_from_file,
 )
 from typing import List, Dict
+from duplicates import DuplicateFinder
 from scorecard_store import load_scorecards
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -202,6 +202,7 @@ st.markdown("---")
 st.markdown("### Results")
 
 all_reviews: List[Dict] = []
+duplicates = DuplicateFinder()  # Covers every file in this run
 
 for file in uploaded_files:
     ftype = file.type
@@ -218,6 +219,7 @@ for file in uploaded_files:
             file, jd, provider, model, api_key, ollama_host,
             scorecard=active_scorecard,
             reader=reader,
+            duplicates=duplicates,
             progress_bar=progress_bar,
         )
         progress_bar.empty()
@@ -227,18 +229,23 @@ for file in uploaded_files:
             all_reviews.extend(reviews)
             render_results_table(reviews, file.name, active_scorecard)
         else:
-            st.warning(f"No supported resume files found in `{file.name}`.")
+            st.warning(f"No resumes were scored from `{file.name}`.")
 
     else:
         with st.spinner(f"Analyzing `{file.name}`…"):
-            file_bytes = file.read()
-            text = extract_text_from_file(file_bytes, file.name, reader)
-            if text:
-                review = generate_review(text, jd, provider, model, api_key, ollama_host, active_scorecard)
-                if review:
-                    review["File"] = file.name
-                    all_reviews.append(review)
-                    render_candidate_card(review, active_scorecard)
+            review = review_file(
+                file.read(), file.name, jd, provider, model, api_key, ollama_host,
+                active_scorecard, reader, duplicates,
+            )
+            if review:
+                all_reviews.append(review)
+                render_candidate_card(review, active_scorecard)
+
+if duplicates.skipped:
+    st.info(
+        f"{len(duplicates.skipped)} duplicate file(s) skipped:\n"
+        + "\n".join(f"- `{copy}` is the same as `{scored}`" for copy, scored in duplicates.skipped)
+    )
 
 if len(all_reviews) > 1:
     st.markdown("---")

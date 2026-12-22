@@ -10,6 +10,7 @@ import pandas as pd
 import PyPDF2 as pdf
 from dotenv import load_dotenv
 from typing import List, Dict, Optional
+from duplicates import DuplicateFinder, file_fingerprint, text_fingerprint
 from file_types import detect_type, read_doc_text
 from ocr import (
     MIN_PAGE_CHARS, PageReader, load_images, read_with_chandra, read_with_surya,
@@ -477,6 +478,36 @@ def generate_review(
         return None
 
 
+def review_file(
+    file_bytes: bytes,
+    filename: str,
+    jd: str,
+    provider: str,
+    model: str,
+    api_key: str,
+    ollama_host: str,
+    scorecard: dict,
+    reader: PageReader,
+    duplicates: DuplicateFinder,
+) -> Optional[Dict]:
+    """Read and score one file. Returns None if it failed or is a duplicate."""
+    file_print = file_fingerprint(file_bytes)
+    if duplicates.is_duplicate(filename, file_print):  # Before any slow page reading
+        return None
+    text = extract_text_from_file(file_bytes, filename, reader)
+    if not text:
+        return None
+    # With a page missing, matching text doesn't prove the files are the same.
+    text_print = None if UNREAD_PAGE in text else text_fingerprint(text)
+    if duplicates.is_duplicate(filename, text_print):
+        return None
+    review = generate_review(text, jd, provider, model, api_key, ollama_host, scorecard)
+    if review:
+        review["File"] = filename
+        duplicates.add(filename, file_print, text_print)
+    return review
+
+
 def process_zip_file(
     zip_file,
     jd: str,
@@ -486,6 +517,7 @@ def process_zip_file(
     ollama_host: str,
     scorecard: dict,
     reader: PageReader,
+    duplicates: DuplicateFinder,
     progress_bar=None,
 ) -> List[Dict]:
     reviews = []
@@ -510,14 +542,14 @@ def process_zip_file(
             with zf.open(entry) as f:
                 file_bytes = f.read()
 
-            text = extract_text_from_file(file_bytes, entry, reader)
-            review = None
-            if text:
-                review = generate_review(text, jd, provider, model, api_key, ollama_host, scorecard)
+            already_skipped = len(duplicates.skipped)
+            review = review_file(
+                file_bytes, entry, jd, provider, model, api_key, ollama_host,
+                scorecard, reader, duplicates,
+            )
             if review:
-                review["File"] = entry
                 reviews.append(review)
-            else:
+            elif len(duplicates.skipped) == already_skipped:
                 missed.append(entry)
 
         if progress_bar:

@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw
 import app_core
 import file_types
 import ocr
+from duplicates import DuplicateFinder
 from file_types import detect_type
 from ocr import OcrUnavailable, PageReader
 
@@ -229,6 +230,6 @@ def test_zip_scores_unnamed_types_and_reports_the_rest(monkeypatch):
         zf.writestr("notes", b"x")
         zf.writestr("__MACOSX/._cv.pdf", b"x")
     result = app_core.process_zip_file(
-        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]))
+        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]), DuplicateFinder())
     assert [r["File"] for r in result] == ["Tila Document"]
     assert "1 file(s) were not scored" in warnings[-1] and "notes" in warnings[-1]
