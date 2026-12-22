@@ -27,6 +27,7 @@ import time
 from io import BytesIO
 from typing import Callable, Dict, List, Optional, Tuple
 
+import pypdfium2
 import requests
 from PIL import Image, ImageOps, ImageSequence
 
@@ -42,6 +43,8 @@ SURYA_PROMPT = "OCR this block image to HTML."
 SURYA_MAX_TOKENS = 5000
 SURYA_PAGE_SECONDS = 300
 CHANDRA_API_URL = "https://www.datalab.to/api/v1/marker"
+
+_pdfium_lock = threading.Lock()  # PDFium is not thread-safe.
 
 Engine = Tuple[str, Callable[[bytes], str]]
 
@@ -78,27 +81,39 @@ def ink_share(image: Image.Image) -> float:
     return ink / sum(histogram)
 
 
-def scanned_pdf_pages(file_bytes: bytes, page_texts: List[str]) -> Dict[int, Image.Image]:
-    """Render the PDF pages that show content but have almost no text.
+def is_garbled(text: str) -> bool:
+    """True if a PDF's text has lost its word breaks: "J o h n" or "JohnSmithLagos"."""
+    words = re.findall(r"[^\W\d_]+", text)
+    letters = sum(map(len, words))
+    if letters < MIN_PAGE_CHARS:
+        return False
+    single = sum(len(word) == 1 for word in words) / len(words)
+    return single > 0.4 or letters / len(words) > 10
 
-    Checked per page: a typed cover letter in front of a scanned CV would
-    otherwise pass as a file with enough text.
+
+def read_pdf(file_bytes: bytes) -> Tuple[List[str], Dict[int, Image.Image]]:
+    """Return each page's text, and images of the pages that text doesn't cover.
+
+    Those are pages that show content but have almost no text, or whose text is
+    garbled. Checked per page: a typed cover letter in front of a scanned CV
+    would otherwise pass as a file with enough text.
     """
-    import pypdfium2
-
-    sparse = [i for i, text in enumerate(page_texts) if len(text.strip()) < MIN_PAGE_CHARS]
-    if not sparse:
-        return {}
-    pages = {}
-    pdf = pypdfium2.PdfDocument(file_bytes)
-    try:
-        for i in sparse:
-            image = pdf[i].render(scale=RENDER_DPI / 72).to_pil()
-            if ink_share(image) >= MIN_INK:
-                pages[i] = image
-    finally:
-        pdf.close()
-    return pages
+    texts, images = [], {}
+    with _pdfium_lock:
+        pdf = pypdfium2.PdfDocument(file_bytes)
+        try:
+            for i, page in enumerate(pdf):
+                # PDFium marks a hyphen at a line end with U+FFFE.
+                text = page.get_textpage().get_text_range()
+                text = text.replace("\r\n", "\n").replace("\ufffe", "-").strip()
+                texts.append(text)
+                if len(text) < MIN_PAGE_CHARS or is_garbled(text):
+                    image = page.render(scale=RENDER_DPI / 72).to_pil()
+                    if ink_share(image) >= MIN_INK:
+                        images[i] = image
+        finally:
+            pdf.close()
+    return texts, images
 
 
 # ── Surya (local) ─────────────────────────────────────────────────────────────

@@ -7,14 +7,13 @@ import streamlit as st
 import os
 import zipfile
 import pandas as pd
-import PyPDF2 as pdf
 from dotenv import load_dotenv
 from typing import List, Dict, Optional
 from duplicates import DuplicateFinder, file_fingerprint, text_fingerprint
 from file_types import detect_type, read_doc_text
 from ocr import (
-    MIN_PAGE_CHARS, PageReader, load_images, read_with_chandra, read_with_surya,
-    scanned_pdf_pages, surya_installed,
+    MIN_PAGE_CHARS, PageReader, is_garbled, load_images, read_pdf,
+    read_with_chandra, read_with_surya, surya_installed,
 )
 
 load_dotenv()
@@ -357,11 +356,13 @@ def _read_scans(images: list, reader: PageReader) -> List[str]:
 
 
 def extract_pdf_text(file_bytes: bytes, reader: PageReader) -> str:
-    pages = [page.extract_text() or "" for page in pdf.PdfReader(BytesIO(file_bytes)).pages]
-    scans = scanned_pdf_pages(file_bytes, pages)
+    pages, scans = read_pdf(file_bytes)
     for index, text in zip(scans, _read_scans(list(scans.values()), reader)):
-        # Keep the little text the page had: it may be a typed header on a scan.
-        pages[index] = f"{pages[index]}\n{text}".strip()
+        if not is_garbled(pages[index]):
+            # Keep the little text the page had: it may be a typed header on a scan.
+            pages[index] = f"{pages[index]}\n{text}".strip()
+        elif text != UNREAD_PAGE:
+            pages[index] = text  # Otherwise garbled text is better than none.
     return "\n".join(pages)
 
 

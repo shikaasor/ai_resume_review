@@ -57,7 +57,7 @@ Dependencies
 
 streamlit
 groq
-PyPDF2
+pypdfium2
 pandas
 python-dotenv
 Pillow

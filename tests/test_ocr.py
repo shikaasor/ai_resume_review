@@ -48,23 +48,36 @@ def _gone(_):
 
 
 def test_only_scanned_pages_are_selected():
-    data = _pdf("scan", "blank", "scan")
-    assert list(ocr.scanned_pdf_pages(data, ["", "", "typed text " * 20])) == [0]
+    texts, images = ocr.read_pdf(_pdf("scan", "blank", "scan"))
+    assert texts == ["", "", ""] and list(images) == [0, 2]
 
 
-def test_scanned_page_behind_typed_page_is_read_in_place(monkeypatch):
-    class Page:
-        def __init__(self, text): self.text = text
-        def extract_text(self): return self.text
+@pytest.mark.parametrize("text, expected", [
+    ("Programme officer with five years of experience. " * 5, False),
+    (" ".join("Programme officer with five years " * 5), True),
+    ("ProgrammeOfficerWithFiveYearsOfExperience " * 5, True),
+    ("A B C", False),
+    ("2019 - 2021 | 08030000000 | " * 20, False),
+])
+def test_is_garbled(text, expected):
+    assert ocr.is_garbled(text) is expected
 
-    class Reader:
-        def __init__(self, _): self.pages = [Page("typed cover letter " * 20), Page("")]
 
-    monkeypatch.setattr(app_core.pdf, "PdfReader", Reader)
-    text = app_core.extract_text_from_file(
-        _pdf("scan", "scan"), "cv.pdf", PageReader([("ok", lambda _: "SCANNED CV")])
-    )
-    assert text.startswith("typed cover letter") and text.endswith("SCANNED CV")
+GOOD = "typed cover letter " * 20
+GARBLED = " ".join("garbled resume text" * 10)
+
+
+@pytest.mark.parametrize("second_page, engine, expected", [
+    ("", lambda _: "SCANNED CV", GOOD + "\nSCANNED CV"),
+    ("Page 2", lambda _: "SCANNED CV", GOOD + "\nPage 2\nSCANNED CV"),
+    (GARBLED, lambda _: "CLEAN CV", GOOD + "\nCLEAN CV"),
+    (GARBLED, _fail, GOOD + "\n" + GARBLED),
+    ("", _fail, GOOD + "\n" + app_core.UNREAD_PAGE),
+])
+def test_page_images_fill_in_for_missing_or_garbled_text(monkeypatch, second_page, engine, expected):
+    monkeypatch.setattr(app_core, "read_pdf", lambda _: ([GOOD, second_page], {1: _page("scan")}))
+    text = app_core.extract_text_from_file(_pdf("scan"), "cv.pdf", PageReader([("e", engine)]))
+    assert text == expected
 
 
 def test_falls_back_and_drops_unavailable_engine():
