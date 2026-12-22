@@ -1,6 +1,6 @@
 import re
 import json
-import time
+import base64
 from datetime import date
 from io import BytesIO
 import streamlit as st
@@ -10,6 +10,11 @@ import pandas as pd
 import PyPDF2 as pdf
 from dotenv import load_dotenv
 from typing import List, Dict, Optional
+from file_types import detect_type, read_doc_text
+from ocr import (
+    MIN_PAGE_CHARS, PageReader, load_images, read_with_chandra, read_with_surya,
+    scanned_pdf_pages, surya_installed,
+)
 
 load_dotenv()
 
@@ -76,24 +81,6 @@ PROVIDERS: Dict[str, dict] = {
     },
 }
 
-# ── File-type config ──────────────────────────────────────────────────────────
-CHANDRA_API_URL = "https://www.datalab.to/api/v1/marker"
-
-IMAGE_MIME_TYPES = {
-    "png":  "image/png",
-    "jpg":  "image/jpeg",
-    "jpeg": "image/jpeg",
-    "tiff": "image/tiff",
-    "tif":  "image/tiff",
-    "bmp":  "image/bmp",
-    "webp": "image/webp",
-}
-
-SUPPORTED_EXTENSIONS = {"pdf", "docx", "doc"} | set(IMAGE_MIME_TYPES)
-
-# Streamlit accepts these in the file uploader
-UPLOAD_TYPES = ["zip", "pdf", "docx", "doc", "png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp"]
-
 # ── Prompts ───────────────────────────────────────────────────────────────────
 _PROMPTS_DIR = os.path.join(os.path.dirname(__file__), "prompts")
 
@@ -107,6 +94,7 @@ SYSTEM_PROMPT_STL        = _load_prompt("system_stl.txt")
 SYSTEM_PROMPT_GENERAL    = _load_prompt("system_general.txt")
 SYSTEM_PROMPT_CV_JD      = _load_prompt("system_cv_jd_analysis.txt")
 USER_PROMPT              = _load_prompt("user.txt")
+TRANSCRIBE_PROMPT        = _load_prompt("transcribe.txt")
 
 # Scored fields in display order
 SCORE_FIELDS = [
@@ -189,7 +177,7 @@ SCORECARDS = {
         "required_keys": {
             "name_applicant", "phone_number", "email_address",
             "educational_qualifications", "professional_certification",
-            "relevant_work_experience", "overall_assessment",
+            "relevant_work_experience", "cover_letter", "overall_assessment",
             "education_credentials", "years_depth_of_experience",
             "technical_functional_skills", "leadership_management",
             "sector_industry_fit", "problem_solving_analytical",
@@ -199,6 +187,7 @@ SCORECARDS = {
             ("Education",      "educational_qualifications"),
             ("Certifications", "professional_certification"),
             ("Experience",     "relevant_work_experience"),
+            ("Cover Letter",   "cover_letter"),
         ],
     },
     "CV vs JD Analysis (GGHN)": {
@@ -237,6 +226,10 @@ SCORECARDS = {
 }
 
 
+# Every model listed for these providers accepts images.
+VISION_PROVIDERS = {"Gemini", "Claude", "OpenAI"}
+
+
 # ── LLM dispatch ──────────────────────────────────────────────────────────────
 def call_llm(
     user_prompt: str,
@@ -245,25 +238,39 @@ def call_llm(
     api_key: str = "",
     ollama_host: str = "http://localhost:11434",
     system_prompt: str = "",
+    image: Optional[bytes] = None,
 ) -> str:
-    """Route a prompt to the selected LLM provider and return the response text."""
+    """Route a prompt to the selected LLM provider and return the response text.
+
+    *image* is an optional PNG, accepted only by VISION_PROVIDERS.
+    """
+    if image and provider not in VISION_PROVIDERS:
+        raise ValueError(f"{provider} is not set up to read images")
+    image_b64 = base64.b64encode(image).decode() if image else ""
 
     if provider == "Gemini":
         import google.generativeai as genai
         genai.configure(api_key=api_key)
         kwargs = {"system_instruction": system_prompt} if system_prompt else {}
         m = genai.GenerativeModel(model, **kwargs)
-        response = m.generate_content(user_prompt)
+        parts = [{"mime_type": "image/png", "data": image}, user_prompt] if image else user_prompt
+        response = m.generate_content(parts)
         return response.text
 
     elif provider == "Claude":
         import anthropic
         client = anthropic.Anthropic(api_key=api_key)
         kwargs = {"system": system_prompt} if system_prompt else {}
+        content = user_prompt
+        if image:
+            content = [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_b64}},
+                {"type": "text", "text": user_prompt},
+            ]
         message = client.messages.create(
             model=model,
             max_tokens=16000,  # Covers thinking as well as the visible response.
-            messages=[{"role": "user", "content": user_prompt}],
+            messages=[{"role": "user", "content": content}],
             **kwargs,
         )
         # Current models can return thinking blocks before the text block.
@@ -275,7 +282,13 @@ def call_llm(
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": user_prompt})
+        content = user_prompt
+        if image:
+            content = [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}", "detail": "high"}},
+                {"type": "text", "text": user_prompt},
+            ]
+        messages.append({"role": "user", "content": content})
         response = client.chat.completions.create(model=model, messages=messages)
         return response.choices[0].message.content
 
@@ -307,130 +320,108 @@ def call_llm(
 
 
 # ── Text extraction ───────────────────────────────────────────────────────────
-def extract_pdf_text(file_bytes: bytes, chandra_api_key: str = "") -> Optional[str]:
-    """Extract text from a PDF given its raw bytes.
+OCR_SURYA, OCR_VISION, OCR_CHANDRA = "Surya (local)", "Selected AI model", "Chandra (cloud)"
+UNREAD_PAGE = "[This page is a scan that could not be read]"
+OCR_ENGINES = [OCR_SURYA, OCR_VISION, OCR_CHANDRA]
 
-    Falls back to Chandra OCR when the PDF is image-based (scanned)
-    and yields fewer than 100 characters of selectable text.
-    """
-    try:
-        reader = pdf.PdfReader(BytesIO(file_bytes))
-        text = "".join(
-            page.extract_text() for page in reader.pages if page.extract_text()
+
+def build_page_reader(
+    first_choice: str,
+    provider: str,
+    model: str,
+    api_key: str = "",
+    chandra_api_key: str = "",
+) -> PageReader:
+    """Return a reader that tries *first_choice*, then the other usable engines."""
+    usable = {}
+    if surya_installed():
+        usable[OCR_SURYA] = read_with_surya
+    if provider in VISION_PROVIDERS and api_key:
+        usable[OCR_VISION] = lambda png: call_llm(
+            TRANSCRIBE_PROMPT, provider, model, api_key, image=png
         )
-    except Exception as e:
-        st.error(f"Error parsing PDF: {e}")
-        return None
-
-    if len(text.strip()) >= 100:
-        return text
-
-    # Insufficient text — likely a scanned/image-based PDF
     if chandra_api_key:
-        st.info("PDF appears to be image-based — running OCR via Chandra…")
-        return ocr_with_chandra(file_bytes, "resume.pdf", chandra_api_key)
-
-    if text.strip():
-        return text  # Return the little text we have rather than nothing
-
-    st.warning(
-        "This PDF contains no selectable text and no Chandra API key is set. "
-        "Provide a Chandra key in the sidebar to enable OCR for scanned PDFs."
-    )
-    return None
+        usable[OCR_CHANDRA] = lambda png: read_with_chandra(png, chandra_api_key)
+    order = sorted(OCR_ENGINES, key=lambda name: name != first_choice)
+    return PageReader([(name, usable[name]) for name in order if name in usable])
 
 
-def extract_docx_text(file_bytes: bytes) -> Optional[str]:
-    """Extract text from a .docx file given its raw bytes."""
-    try:
-        import docx  # python-docx
-        doc = docx.Document(BytesIO(file_bytes))
-        parts: List[str] = []
-        for para in doc.paragraphs:
-            if para.text.strip():
-                parts.append(para.text)
-        for table in doc.tables:
-            for row in table.rows:
-                cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                if cells:
-                    parts.append(" | ".join(cells))
-        return "\n".join(parts) if parts else None
-    except Exception as e:
-        st.error(f"Error parsing DOCX: {e}")
-        return None
+def _read_scans(images: list, reader: PageReader) -> List[str]:
+    """Read page images, marking any that fail so the gap is visible to the reviewer."""
+    texts = []
+    for n, image in enumerate(images, 1):
+        with st.spinner(f"Reading scanned page {n} of {len(images)}…"):
+            texts.append(reader.read(image) or UNREAD_PAGE)
+    return texts
 
 
-def ocr_with_chandra(file_bytes: bytes, filename: str, api_key: str) -> Optional[str]:
-    """Submit a file (image or PDF) to Chandra (Datalab Marker) OCR and return markdown."""
-    import requests as req
+def extract_pdf_text(file_bytes: bytes, reader: PageReader) -> str:
+    pages = [page.extract_text() or "" for page in pdf.PdfReader(BytesIO(file_bytes)).pages]
+    scans = scanned_pdf_pages(file_bytes, pages)
+    for index, text in zip(scans, _read_scans(list(scans.values()), reader)):
+        # Keep the little text the page had: it may be a typed header on a scan.
+        pages[index] = f"{pages[index]}\n{text}".strip()
+    return "\n".join(pages)
 
-    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    mime = IMAGE_MIME_TYPES.get(ext, "application/pdf")
 
-    headers = {"X-Api-Key": api_key}
-    files = {
-        "file": (filename, file_bytes, mime),
-        "output_format": (None, "markdown"),
-        "mode": (None, "accurate"),
-    }
-    try:
-        resp = req.post(CHANDRA_API_URL, files=files, headers=headers, timeout=60)
-        resp.raise_for_status()
-        check_url = resp.json()["request_check_url"]
-
-        for _ in range(300):  # poll up to 10 minutes (2 s × 300)
-            time.sleep(2)
-            poll = req.get(check_url, headers=headers, timeout=30)
-            result = poll.json()
-            if result["status"] == "complete":
-                return result.get("markdown", "")
-            elif result["status"] == "failed":
-                st.error(f"Chandra OCR failed: {result.get('error', 'Unknown error')}")
-                return None
-
-        st.error("Chandra OCR timed out after 10 minutes.")
-        return None
-    except Exception as e:
-        st.error(f"Chandra OCR error: {e}")
-        return None
+def extract_docx_text(file_bytes: bytes, reader: PageReader) -> str:
+    import docx  # python-docx
+    doc = docx.Document(BytesIO(file_bytes))
+    parts: List[str] = []
+    for para in doc.paragraphs:
+        if para.text.strip():
+            parts.append(para.text)
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text.strip()]
+            if cells:
+                parts.append(" | ".join(cells))
+    text = "\n".join(parts)
+    if len(text) < MIN_PAGE_CHARS:
+        # Probably scans pasted into Word.
+        images = [
+            image
+            for rel in doc.part.rels.values()
+            if rel.reltype.endswith("/image") and not rel.is_external
+            for image in load_images(rel.target_part.blob)
+        ]
+        text = "\n".join([text, *_read_scans(images, reader)])
+    return text
 
 
 def extract_text_from_file(
     file_bytes: bytes,
     filename: str,
-    chandra_api_key: str = "",
+    reader: PageReader,
 ) -> Optional[str]:
-    """Unified dispatcher: route to the right extractor based on file extension."""
-    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-
-    if ext == "pdf":
-        return extract_pdf_text(file_bytes, chandra_api_key)
-
-    elif ext == "docx":
-        return extract_docx_text(file_bytes)
-
-    elif ext == "doc":
-        # Try python-docx; it may partially work on some .doc files
-        text = extract_docx_text(file_bytes)
-        if not text:
-            st.warning(
-                f"`{filename}`: Legacy .doc format could not be parsed. "
-                "Convert to .docx for best results."
-            )
-        return text
-
-    elif ext in IMAGE_MIME_TYPES:
-        if not chandra_api_key:
-            st.warning(
-                f"`{filename}`: Image OCR requires a Chandra API key "
-                "(set `CHANDRA_API_KEY` in the sidebar)."
-            )
+    """Return a file's text, or None (with a warning on screen) if it can't be read."""
+    seen_errors = len(reader.errors)
+    try:
+        kind = detect_type(file_bytes, filename)
+        if kind == "pdf":
+            text = extract_pdf_text(file_bytes, reader)
+        elif kind == "docx":
+            text = extract_docx_text(file_bytes, reader)
+        elif kind == "doc":
+            text = read_doc_text(file_bytes)
+        elif kind == "image":
+            text = "\n".join(_read_scans(load_images(file_bytes), reader))
+        else:
+            st.warning(f"Unsupported file type: `{filename}`")
             return None
-        return ocr_with_chandra(file_bytes, filename, chandra_api_key)
-
-    else:
-        st.warning(f"Unsupported file type: `{filename}`")
+    except Exception as e:
+        st.error(f"`{filename}` could not be opened: {e}")
         return None
+
+    unread = text.count(UNREAD_PAGE)
+    if unread:
+        reasons = "; ".join(reader.errors[seen_errors:]) or "no engine for scanned pages is available"
+        st.warning(f"`{filename}`: {unread} scanned page(s) could not be read ({reasons}).")
+    if not text.replace(UNREAD_PAGE, "").strip():
+        if not unread:
+            st.warning(f"`{filename}` contains no readable text.")
+        return None
+    return text
 
 
 # ── Response parsing & review generation ─────────────────────────────────────
@@ -494,16 +485,18 @@ def process_zip_file(
     api_key: str,
     ollama_host: str,
     scorecard: dict,
-    chandra_api_key: str = "",
+    reader: PageReader,
     progress_bar=None,
 ) -> List[Dict]:
     reviews = []
+    missed = []
     with zipfile.ZipFile(zip_file, "r") as zf:
-        candidates = [
-            n for n in zf.namelist()
-            if not n.endswith("/")
-            and n.lower().rsplit(".", 1)[-1] in SUPPORTED_EXTENSIONS
-        ]
+        candidates = []
+        for n in zf.namelist():
+            # Skip folders and the hidden files macOS and Word leave behind.
+            if n.endswith("/") or os.path.basename(n).startswith((".", "~$")):
+                continue
+            candidates.append(n)
         total = len(candidates)
         if total == 0:
             return reviews
@@ -517,21 +510,23 @@ def process_zip_file(
             with zf.open(entry) as f:
                 file_bytes = f.read()
 
-            ext = entry.lower().rsplit(".", 1)[-1]
-            if ext in IMAGE_MIME_TYPES:
-                with st.spinner(f"OCR via Chandra: `{entry}`…"):
-                    text = extract_text_from_file(file_bytes, entry, chandra_api_key)
-            else:
-                text = extract_text_from_file(file_bytes, entry, chandra_api_key)
-
+            text = extract_text_from_file(file_bytes, entry, reader)
+            review = None
             if text:
                 review = generate_review(text, jd, provider, model, api_key, ollama_host, scorecard)
-                if review:
-                    review["File"] = entry
-                    reviews.append(review)
+            if review:
+                review["File"] = entry
+                reviews.append(review)
+            else:
+                missed.append(entry)
 
         if progress_bar:
             progress_bar.progress(1.0, text="Done!")
+    if missed:
+        st.warning(
+            f"{len(missed)} file(s) were not scored, check them by hand:\n"
+            + "\n".join(f"- `{name}`" for name in missed)
+        )
     return reviews
 
 
@@ -904,5 +899,6 @@ def render_results_table(reviews: List[Dict], source_name: str, scorecard: dict)
         xlsx,
         f"{source_name.replace('.zip', '')}_scorecard.xlsx",
         EXCEL_MIME,
+        on_click="ignore",  # A rerun would clear the results.
         use_container_width=True,
     )

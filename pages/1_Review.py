@@ -3,9 +3,9 @@ import streamlit as st
 from app_core import (
     SCORECARDS,
     PROVIDERS,
-    UPLOAD_TYPES,
-    IMAGE_MIME_TYPES,
+    OCR_ENGINES,
     EXCEL_MIME,
+    build_page_reader,
     generate_review,
     process_zip_file,
     generate_excel,
@@ -79,18 +79,26 @@ with st.sidebar:
     active_scorecard = merged_scorecards[scorecard_name]
 
     st.divider()
-    st.markdown("## 🔍 OCR (Images)")
-    chandra_api_key = st.text_input(
-        "CHANDRA_API_KEY",
-        value=os.getenv("CHANDRA_API_KEY", ""),
-        type="password",
+    st.markdown("## 🔍 Scanned pages")
+    ocr_choice = st.selectbox(
+        "Read scans with",
+        OCR_ENGINES,
         help=(
-            "Required for image files (PNG, JPG, TIFF, BMP, WebP). "
-            "Get your key at datalab.to"
+            "Used only for images and for PDF pages with no selectable text. "
+            "Surya runs on this computer: private and free, but takes 1 to 2.5 minutes per page. "
+            "The selected AI model (Gemini, Claude or OpenAI) takes seconds. "
+            "If your choice is unavailable, the others are tried."
         ),
     )
-    if not chandra_api_key:
-        st.caption("No Chandra key — image OCR disabled.")
+    chandra_api_key = st.text_input(
+        "CHANDRA_API_KEY (optional)",
+        value=os.getenv("CHANDRA_API_KEY", ""),
+        type="password",
+        help="Only needed for Chandra. Get a key at datalab.to",
+    )
+    reader = build_page_reader(ocr_choice, provider, model, api_key, chandra_api_key)
+    if not reader.engines:
+        st.caption("No engine available: scanned pages can't be read.")
 
     st.divider()
     st.markdown("### ℹ️ About")
@@ -149,11 +157,11 @@ with col_right:
     st.subheader("Candidate Resumes")
     uploaded_files = st.file_uploader(
         "Upload Resumes",
-        type=UPLOAD_TYPES,
         accept_multiple_files=True,
         help=(
             "Supported: PDF, DOCX, DOC, PNG, JPG, JPEG, TIFF, BMP, WebP, ZIP. "
-            "Images are OCR'd via Chandra (API key required)."
+            "Images and scanned pages are read automatically, "
+            "and files with a missing or wrong extension are recognised."
         ),
         label_visibility="collapsed",
     )
@@ -209,7 +217,7 @@ for file in uploaded_files:
         reviews = process_zip_file(
             file, jd, provider, model, api_key, ollama_host,
             scorecard=active_scorecard,
-            chandra_api_key=chandra_api_key,
+            reader=reader,
             progress_bar=progress_bar,
         )
         progress_bar.empty()
@@ -222,17 +230,9 @@ for file in uploaded_files:
             st.warning(f"No supported resume files found in `{file.name}`.")
 
     else:
-        ext = fname.rsplit(".", 1)[-1] if "." in fname else ""
-        is_image = ext in IMAGE_MIME_TYPES
-
-        spinner_label = (
-            f"OCR via Chandra: `{file.name}`…"
-            if is_image
-            else f"Analyzing `{file.name}`…"
-        )
-        with st.spinner(spinner_label):
+        with st.spinner(f"Analyzing `{file.name}`…"):
             file_bytes = file.read()
-            text = extract_text_from_file(file_bytes, file.name, chandra_api_key)
+            text = extract_text_from_file(file_bytes, file.name, reader)
             if text:
                 review = generate_review(text, jd, provider, model, api_key, ollama_host, active_scorecard)
                 if review:
@@ -248,5 +248,6 @@ if len(all_reviews) > 1:
         xlsx_all,
         "scorecard_all.xlsx",
         EXCEL_MIME,
+        on_click="ignore",  # A rerun would clear the results.
         use_container_width=True,
     )

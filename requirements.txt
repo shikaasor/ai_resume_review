@@ -9,3 +9,6 @@ anthropic
 openai
 python-docx
 openpyxl
+pypdfium2
+requests
+olefile
