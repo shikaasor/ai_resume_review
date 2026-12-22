@@ -16,6 +16,7 @@ from app_core import (
 )
 from typing import List, Dict
 from duplicates import DuplicateFinder
+from progress import RunProgress, RunStopped, delete_saved_results, has_saved_results
 from scorecard_store import load_scorecards
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -99,6 +100,17 @@ with st.sidebar:
     reader = build_page_reader(ocr_choice, provider, model, api_key, chandra_api_key)
     if not reader.engines:
         st.caption("No engine available: scanned pages can't be read.")
+
+    if has_saved_results():
+        st.divider()
+        st.markdown("## 💾 Saved results")
+        st.caption(
+            "Scored resumes are saved on this computer so an interrupted run can "
+            "continue. They include names and contact details."
+        )
+        if st.button("Delete saved results"):
+            delete_saved_results()
+            st.rerun()
 
     st.divider()
     st.markdown("### ℹ️ About")
@@ -203,6 +215,7 @@ st.markdown("### Results")
 
 all_reviews: List[Dict] = []
 duplicates = DuplicateFinder()  # Covers every file in this run
+progress = RunProgress(jd, provider, model, active_scorecard["system_prompt"])
 
 for file in uploaded_files:
     ftype = file.type
@@ -220,6 +233,7 @@ for file in uploaded_files:
             scorecard=active_scorecard,
             reader=reader,
             duplicates=duplicates,
+            progress=progress,
             progress_bar=progress_bar,
         )
         progress_bar.empty()
@@ -233,13 +247,29 @@ for file in uploaded_files:
 
     else:
         with st.spinner(f"Analyzing `{file.name}`…"):
-            review = review_file(
-                file.read(), file.name, jd, provider, model, api_key, ollama_host,
-                active_scorecard, reader, duplicates,
-            )
+            try:
+                review = review_file(
+                    file.read(), file.name, jd, provider, model, api_key, ollama_host,
+                    active_scorecard, reader, duplicates, progress,
+                )
+            except RunStopped as e:
+                progress.stopped = str(e)
+                review = None
             if review:
                 all_reviews.append(review)
                 render_candidate_card(review, active_scorecard)
+
+    if progress.stopped:
+        break
+
+if progress.stopped:
+    st.error(
+        f"**The run stopped early because {provider} kept failing:** {progress.stopped}\n\n"
+        "Everything scored so far is saved. Once this is fixed, upload the same files with the "
+        "same job description, model and scorecard, and it will continue from here."
+    )
+if progress.reused:
+    st.info(f"{progress.reused} result(s) were reused from an earlier run.")
 
 if duplicates.skipped:
     st.info(

@@ -3,7 +3,7 @@ python-dotenv
 pillow
 pandas
 groq
-google-generativeai
+google-genai
 anthropic
 openai
 python-docx

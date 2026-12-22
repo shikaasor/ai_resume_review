@@ -16,6 +16,7 @@ import ocr
 from duplicates import DuplicateFinder
 from file_types import detect_type
 from ocr import OcrUnavailable, PageReader
+from progress import RunProgress
 
 
 @pytest.fixture(autouse=True)
@@ -233,7 +234,7 @@ def test_doc_text_is_assembled_from_both_encodings(monkeypatch):
         file_types.read_doc_text(b"")
 
 
-def test_zip_scores_unnamed_types_and_reports_the_rest(monkeypatch):
+def test_zip_scores_unnamed_types_and_reports_the_rest(monkeypatch, tmp_path):
     warnings = []
     monkeypatch.setattr(app_core.st, "warning", warnings.append)
     monkeypatch.setattr(app_core, "generate_review", lambda text, *_: {"text": text})
@@ -243,6 +244,7 @@ def test_zip_scores_unnamed_types_and_reports_the_rest(monkeypatch):
         zf.writestr("notes", b"x")
         zf.writestr("__MACOSX/._cv.pdf", b"x")
     result = app_core.process_zip_file(
-        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]), DuplicateFinder())
+        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]), DuplicateFinder(),
+        RunProgress("", "", "", "", dir=str(tmp_path)))
     assert [r["File"] for r in result] == ["Tila Document"]
     assert "1 file(s) were not scored" in warnings[-1] and "notes" in warnings[-1]

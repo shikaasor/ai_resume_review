@@ -1,6 +1,7 @@
 import re
 import json
 import base64
+import time
 from datetime import date
 from io import BytesIO
 import streamlit as st
@@ -17,6 +18,8 @@ from ocr import (
 )
 
 load_dotenv()
+
+from progress import RunProgress, RunStopped, call_with_retries, short_error
 
 # ── Provider configuration ────────────────────────────────────────────────────
 # Models are ordered low to high cost within each provider.
@@ -249,13 +252,18 @@ def call_llm(
     image_b64 = base64.b64encode(image).decode() if image else ""
 
     if provider == "Gemini":
-        import google.generativeai as genai
-        genai.configure(api_key=api_key)
-        kwargs = {"system_instruction": system_prompt} if system_prompt else {}
-        m = genai.GenerativeModel(model, **kwargs)
-        parts = [{"mime_type": "image/png", "data": image}, user_prompt] if image else user_prompt
-        response = m.generate_content(parts)
-        return response.text
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=api_key)
+        contents = [user_prompt]
+        if image:
+            contents.insert(0, types.Part.from_bytes(data=image, mime_type="image/png"))
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(system_instruction=system_prompt or None),
+        )
+        return response.text or ""  # None when the reply was blocked or empty
 
     elif provider == "Claude":
         import anthropic
@@ -337,8 +345,8 @@ def build_page_reader(
     if surya_installed():
         usable[OCR_SURYA] = read_with_surya
     if provider in VISION_PROVIDERS and api_key:
-        usable[OCR_VISION] = lambda png: call_llm(
-            TRANSCRIBE_PROMPT, provider, model, api_key, image=png
+        usable[OCR_VISION] = lambda png: call_with_retries(
+            lambda: call_llm(TRANSCRIBE_PROMPT, provider, model, api_key, image=png), _show_wait
         )
     if chandra_api_key:
         usable[OCR_CHANDRA] = lambda png: read_with_chandra(png, chandra_api_key)
@@ -456,27 +464,31 @@ def generate_review(
     ollama_host: str,
     scorecard: dict,
 ) -> Optional[Dict]:
-    try:
-        # Models don't know the current date, so "Present" roles need it supplied.
-        today = date.today().isoformat()
-        if jd.strip():
-            user_prompt = USER_PROMPT.format(text=text, jd=jd, today=today)
-        else:
-            user_prompt = f"TODAY'S DATE: {today}\n\n<resume>\n{text}\n</resume>"
-        content = call_llm(
+    # Models don't know the current date, so "Present" roles need it supplied.
+    today = date.today().isoformat()
+    if jd.strip():
+        user_prompt = USER_PROMPT.format(text=text, jd=jd, today=today)
+    else:
+        user_prompt = f"TODAY'S DATE: {today}\n\n<resume>\n{text}\n</resume>"
+    content = call_with_retries(
+        lambda: call_llm(
             user_prompt, provider, model, api_key, ollama_host,
             system_prompt=scorecard["system_prompt"],
-        )
-        result = parse_response(content, scorecard)
-        if result is None:
-            st.error("Could not parse the model response. Raw output:")
-            st.code(content)
-        else:
-            result["percentage_suitability"] = overall_score(result, scorecard)
-        return result
-    except Exception as e:
-        st.error(f"Error from {provider}: {e}")
-        return None
+        ),
+        _show_wait,
+    )
+    result = parse_response(content, scorecard)
+    if result is None:
+        st.error("Could not parse the model response. Raw output:")
+        st.code(content)
+    else:
+        result["percentage_suitability"] = overall_score(result, scorecard)
+    return result
+
+
+def _show_wait(seconds: int) -> None:
+    with st.spinner(f"The AI provider is busy or unreachable. Trying again in {seconds} seconds…"):
+        time.sleep(seconds)
 
 
 def review_file(
@@ -490,11 +502,23 @@ def review_file(
     scorecard: dict,
     reader: PageReader,
     duplicates: DuplicateFinder,
+    progress: RunProgress,
 ) -> Optional[Dict]:
-    """Read and score one file. Returns None if it failed or is a duplicate."""
+    """Read and score one file, or return its saved result from an earlier run.
+
+    Returns None if it failed or is a duplicate. Raises RunStopped when the
+    remaining files would fail too.
+    """
     file_print = file_fingerprint(file_bytes)
     if duplicates.is_duplicate(filename, file_print):  # Before any slow page reading
         return None
+    saved = progress.get(file_print)
+    if saved:
+        if duplicates.is_duplicate(filename, saved["text"]):
+            return None
+        duplicates.add(filename, file_print, saved["text"])
+        progress.reused += 1
+        return {**saved["review"], "File": filename}
     text = extract_text_from_file(file_bytes, filename, reader)
     if not text:
         return None
@@ -502,10 +526,18 @@ def review_file(
     text_print = None if UNREAD_PAGE in text else text_fingerprint(text)
     if duplicates.is_duplicate(filename, text_print):
         return None
-    review = generate_review(text, jd, provider, model, api_key, ollama_host, scorecard)
+    try:
+        review = generate_review(text, jd, provider, model, api_key, ollama_host, scorecard)
+        progress.record_success()
+    except Exception as e:
+        progress.record_failure(e)
+        st.error(f"`{filename}`: error from {provider}: {short_error(e)}")
+        return None
     if review:
         review["File"] = filename
         duplicates.add(filename, file_print, text_print)
+        if UNREAD_PAGE not in text:  # Otherwise try the missing page again next time.
+            progress.save(file_print, text_print, review)
     return review
 
 
@@ -519,6 +551,7 @@ def process_zip_file(
     scorecard: dict,
     reader: PageReader,
     duplicates: DuplicateFinder,
+    progress: RunProgress,
     progress_bar=None,
 ) -> List[Dict]:
     reviews = []
@@ -544,10 +577,15 @@ def process_zip_file(
                 file_bytes = f.read()
 
             already_skipped = len(duplicates.skipped)
-            review = review_file(
-                file_bytes, entry, jd, provider, model, api_key, ollama_host,
-                scorecard, reader, duplicates,
-            )
+            try:
+                review = review_file(
+                    file_bytes, entry, jd, provider, model, api_key, ollama_host,
+                    scorecard, reader, duplicates, progress,
+                )
+            except RunStopped as e:
+                progress.stopped = str(e)
+                st.warning(f"Stopped at file {idx + 1} of {total}. {total - idx} file(s) still to do.")
+                break
             if review:
                 reviews.append(review)
             elif len(duplicates.skipped) == already_skipped:

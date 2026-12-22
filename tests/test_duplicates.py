@@ -1,5 +1,6 @@
 """Tests for skipping repeated resumes."""
 
+import tempfile
 import zipfile
 from io import BytesIO
 
@@ -9,6 +10,7 @@ import pytest
 import app_core
 from duplicates import DuplicateFinder, text_fingerprint
 from ocr import PageReader
+from progress import RunProgress
 
 RESUME = "Test Person A, Data Analyst. Phone 0800 000 0001. " + "Built SQL pipelines for clinics. " * 12
 
@@ -30,7 +32,8 @@ def _run(monkeypatch, files, score=lambda text, *_: {"text": text}):
             zf.writestr(name, data)
     finder = DuplicateFinder()
     reviews = app_core.process_zip_file(
-        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]), finder)
+        buf, "", "OpenAI", "m", "", "", app_core.SCORECARDS["General"], PageReader([]), finder,
+        RunProgress("", "", "", "", dir=tempfile.mkdtemp()))
     return [r["File"] for r in reviews], finder.skipped
 
 
